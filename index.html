@@ -1027,6 +1027,7 @@ var Module=typeof Module!="undefined"?Module:{};var ENVIRONMENT_IS_WEB=!!globalT
     <div id="archives" class="section" style="display:none;">
         <h2>🗄️ Archives des budgets précédents</h2>
         <p style="color:#666;font-size:13px;margin-bottom:12px;">Chaque fois que le bar est réinitialisé pour un nouveau budget, l'ancien est conservé ici avec son bilan complet.</p>
+        <button class="btn-info" onclick="basculerVueCumulee()">📚 Voir tout l'historique cumulé (toutes les pages)</button>
         <div id="listeArchives"><p style="color:#999;">Chargement...</p></div>
     </div>
 
@@ -1283,7 +1284,7 @@ async function startRealtimeSync() {
         unsubscribeSnapshot = onSnapshot(doc(db, "buvette", "data"), (snap) => {
             if (snap.exists()) {
                 data = { ...data, ...snap.data() };
-                afficherToutesLesDonnees();
+                if (vueCumulee) afficherVueCumulee(); else afficherToutesLesDonnees();
                 mettreAJourSelects();
                 mettreAJourStatutSauvegarde({ message: '✓ Synchronisé', classe: '' });
                 if (isAdmin && !window.__autoBackupDone) { window.__autoBackupDone = true; sauvegardeSecuriteAuto(); }
@@ -1333,7 +1334,7 @@ function mettreAJourIndicateursTri() {
     });
 }
 async function reinitialiserDonnees() {
-    if (!db || (!isAdmin && !isSaisie)) return;
+    if (!db || !isAdmin) return;
     const nomInput = document.getElementById('resetArchiveNom');
     const nom = (nomInput && nomInput.value.trim()) || ('Budget jusqu\'au ' + new Date().toLocaleDateString('fr-FR'));
     try {
@@ -1351,9 +1352,11 @@ async function reinitialiserDonnees() {
         };
         await setDoc(doc(db, 'buvette', archiveId), archive);
         // 2. Réinitialiser les données actives (le catalogue produits est conservé)
-        data = { apports: [], boissons: data.boissons, achats: [], ventes: [], remboursements: [], offerts: [] };
+        const stk = calculerStock();
+        const produitsReport = data.boissons.map(b => ({ ...b, stockInitial: stk[b.id] ? Math.max(stk[b.id].stockRestant, 0) : (b.stockInitial || 0), coutReport: getCoutAchatMoyen(b.id) }));
+        data = { apports: [], boissons: produitsReport, achats: [], ventes: [], remboursements: [], offerts: [] };
         afficherToutesLesDonnees(); mettreAJourSelects(); fermerModal();
-        await sauvegarderDonnees();
+        await attendreFinSauvegarde(); await sauvegarderDonnees();
         alert('🔄 Budget "' + nom + '" archivé. Nouveau budget démarré !');
     } catch(e) {
         console.error(e);
@@ -1415,10 +1418,10 @@ async function validerInventaireEtNouvelleSaison() {
         };
         await setDoc(doc(db, 'buvette', archiveId), archive);
         // Nouvelle saison : catalogue produits conservé, stock initial = quantités comptées à l'inventaire
-        const nouveauxProduits = data.boissons.map(b => ({ ...b, stockInitial: comptage[b.id] !== undefined ? comptage[b.id] : 0 }));
+        const nouveauxProduits = data.boissons.map(b => ({ ...b, stockInitial: comptage[b.id] !== undefined ? comptage[b.id] : 0, coutReport: getCoutAchatMoyen(b.id) }));
         data = { apports: [], boissons: nouveauxProduits, achats: [], ventes: [], remboursements: [], offerts: [] };
         afficherToutesLesDonnees(); mettreAJourSelects(); fermerInventaireModal();
-        await sauvegarderDonnees();
+        await attendreFinSauvegarde(); await sauvegarderDonnees();
         alert('🗓️ Saison "' + nom + '" archivée. La nouvelle saison démarre avec les stocks comptés !');
     } catch(e) {
         console.error(e);
@@ -1426,12 +1429,77 @@ async function validerInventaireEtNouvelleSaison() {
     }
 }
 
+
+// ===== RÉINTÉGRATION D'ARCHIVE + VUE CUMULÉE =====
+let vueCumulee = false;
+async function attendreFinSauvegarde() { clearTimeout(saveTimeout); while (isSaving) await new Promise(r => setTimeout(r, 100)); }
+const LISTES_BUDGET = ['apports','achats','ventes','remboursements','offerts'];
+function fusionnerListes(base, extra) {
+    const vus = new Set(base.map(x => JSON.stringify(x)));
+    return base.concat((extra || []).filter(x => !vus.has(JSON.stringify(x))));
+}
+async function reintegrerArchive(id) {
+    if (!isAdmin) return;
+    const a = archivesCache.find(x => x.id === id); if (!a) return;
+    if (!confirm('Réintégrer « ' + (a.nom || 'Budget') + ' » dans le budget en cours ?\n\nLes ventes, achats, apports, remboursements et offerts de cette archive sont REMIS dans les pages, avec les ventes déjà saisies depuis (sans doublon). Le stock de départ redevient celui du début de cette archive. L\'archive reste conservée et une copie de sécurité de l\'état actuel est créée avant.')) return;
+    try { await creerSauvegardeSecurite('Avant réintégration de « ' + (a.nom || 'archive') + ' »'); }
+    catch (e) { if (!confirm("Impossible de sauvegarder l'état actuel. Réintégrer quand même ?")) return; }
+    const snap = {}; (a.boissonsSnapshot || []).forEach(b => { snap[b.id] = b; });
+    const boissons = data.boissons.map(b => {
+        const o = snap[b.id], nb = { ...b, stockInitial: o ? (o.stockInitial || 0) : (b.stockInitial || 0) };
+        if (o && typeof o.coutReport === 'number') nb.coutReport = o.coutReport; else if (o) delete nb.coutReport;
+        return nb;
+    });
+    const nd = { boissons };
+    LISTES_BUDGET.forEach(k => { nd[k] = fusionnerListes((a[k] || []).slice(), data[k]); });
+    data = { ...data, ...nd };
+    trierDonneesParDate(); afficherToutesLesDonnees(); mettreAJourSelects();
+    await attendreFinSauvegarde(); await sauvegarderDonnees();
+    alert('✅ Archive réintégrée. Vérifiez Ventes, Stock et Bilan.');
+}
+function construireDonneesCumulees() {
+    const f = { ...data };
+    LISTES_BUDGET.forEach(k => {
+        let l = (data[k] || []).slice();
+        archivesCache.forEach(a => { l = fusionnerListes(l, a[k]); });
+        f[k] = l.sort((x, y) => new Date(y.date) - new Date(x.date));
+    });
+    return f;
+}
+function afficherVueCumulee() {
+    const reel = data;
+    try {
+        data = construireDonneesCumulees();
+        afficherApports(); afficherAchats(); afficherVentes(); afficherRemboursements(); afficherOfferts(); calculerBilan();
+    } finally { data = reel; }
+    afficherStock();
+}
+async function basculerVueCumulee() {
+    if (!isAdmin) return;
+    let b = document.getElementById('bandeauCumul');
+    if (vueCumulee) {
+        vueCumulee = false; document.body.classList.remove('readonly-mode');
+        if (b) b.style.display = 'none';
+        afficherToutesLesDonnees(); return;
+    }
+    await chargerArchives();
+    vueCumulee = true; document.body.classList.add('readonly-mode');
+    if (!b) {
+        b = document.createElement('div'); b.id = 'bandeauCumul';
+        b.style.cssText = 'position:fixed;top:0;left:0;right:0;z-index:9999;background:#f2a61f;color:#0a2f27;padding:10px 14px;font-weight:700;text-align:center;display:flex;gap:12px;justify-content:center;align-items:center;flex-wrap:wrap;';
+        b.innerHTML = '<span>📚 Vue cumulée : budget en cours + toutes les archives (lecture seule)</span><button type="button" onclick="basculerVueCumulee()" style="width:auto;margin:0;min-height:36px;padding:6px 14px;background:#0a2f27;color:#fff;">Revenir au budget en cours</button>';
+        document.body.appendChild(b);
+    }
+    b.style.display = 'flex';
+    afficherVueCumulee();
+}
+
 // ===== ARCHIVES =====
 let archiveOuverteId = null;
 let archivesCache = [];
-function getCoutAchatMoyenDepuis(achats, boissonId) {
+function getCoutAchatMoyenDepuis(achats, boissonId, boissons) {
     const filtres = achats.filter(a => a.boissonId === boissonId);
-    if (!filtres.length) return 0;
+    if (!filtres.length) { const p = (boissons || []).find(b => b.id === boissonId); return (p && p.coutReport) || 0; }
     const qte = filtres.reduce((s,a) => s + a.quantite, 0);
     const cout = filtres.reduce((s,a) => s + a.total, 0);
     return qte > 0 ? cout / qte : 0;
@@ -1442,8 +1510,8 @@ function calculerBilanDepuis(d) {
     const totalRecettes = d.ventes.reduce((s,v) => s+v.total, 0);
     const totalRemboursements = d.remboursements.reduce((s,r) => s+r.montant, 0);
     let totalOffertsValeurVente=0, coutTotalVentes=0, coutTotalOfferts=0;
-    d.offerts.forEach(o => { totalOffertsValeurVente += o.valeurVente; coutTotalOfferts += o.quantite * getCoutAchatMoyenDepuis(d.achats, o.boissonId); });
-    d.ventes.forEach(v => { coutTotalVentes += v.quantite * getCoutAchatMoyenDepuis(d.achats, v.boissonId); });
+    d.offerts.forEach(o => { totalOffertsValeurVente += o.valeurVente; coutTotalOfferts += o.quantite * getCoutAchatMoyenDepuis(d.achats, o.boissonId, d.boissonsSnapshot); });
+    d.ventes.forEach(v => { coutTotalVentes += v.quantite * getCoutAchatMoyenDepuis(d.achats, v.boissonId, d.boissonsSnapshot); });
     const beneficeNet = totalRecettes - (coutTotalVentes + coutTotalOfferts);
     const soldeDisponible = totalApports + totalRecettes - totalDepenses - totalRemboursements;
     const contributeurs = {};
@@ -1491,6 +1559,7 @@ function afficherListeArchives() {
                 <div class="action-icons no-print">
                     <button class="icon-btn btn-small" style="background:#3498db;color:#fff;width:auto;" onclick="voirArchive('${a.id}')"><i class="fas fa-eye"></i> Voir</button>
                     <button class="icon-btn btn-small" style="background:#17a2b8;color:#fff;width:auto;" onclick="exporterArchive('${a.id}')"><i class="fas fa-file-export"></i></button>
+                    ${isAdmin ? `<button class="icon-btn btn-small" style="background:#e67e22;color:#fff;width:auto;" onclick="reintegrerArchive('${a.id}')"><i class="fas fa-rotate-left"></i> Réintégrer</button>` : ''}
                     ${isAdmin ? `<button class="icon-btn delete-btn btn-small" style="width:auto;" onclick="supprimerArchive('${a.id}')"><i class="fas fa-trash"></i></button>` : ''}
                 </div>
             </div>`;
@@ -1548,7 +1617,7 @@ async function supprimerArchive(id) {
 }
 function getCoutAchatMoyen(boissonId) {
     const achats = data.achats.filter(a => a.boissonId === boissonId);
-    if (!achats.length) return 0;
+    if (!achats.length) { const p = data.boissons.find(b => b.id === boissonId); return (p && p.coutReport) || 0; }
     const qte = achats.reduce((s,a) => s + a.quantite, 0);
     const cout = achats.reduce((s,a) => s + a.total, 0);
     return qte > 0 ? cout / qte : 0;
@@ -3054,7 +3123,7 @@ Object.assign(window, {
     ajouterBoisson, supprimerBoisson, activerEditionBoisson, annulerEditionBoisson, sauvegarderModificationBoisson,
     ajouterOffert, supprimerOffert, activerEditionOffert, annulerEditionOffert, sauvegarderModificationOffert,
     trierVentes, trierAchats, trierApports, trierRemboursements, trierOfferts,
-    chargerArchives, voirArchive, fermerArchiveDetailModal, exporterArchive, exporterArchiveOuverte, supprimerArchive,
+    chargerArchives, reintegrerArchive, basculerVueCumulee, voirArchive, fermerArchiveDetailModal, exporterArchive, exporterArchiveOuverte, supprimerArchive,
     ouvrirScanner, fermerScanner, associerCodeBarreScanne, validerCodeManuel, toggleScannerCamera, toggleScannerTorch, creerNouveauProduitDepuisScan,
     declencherPhotoNouveauProduit, onPhotoNouveauProduitSelectionnee, declencherChangementPhoto, onPhotoProduitExistantSelectionnee, masquerPhotoPreview, toggleAchatGratuit,
     ouvrirInventaireModal, fermerInventaireModal, validerInventaireEtNouvelleSaison,
